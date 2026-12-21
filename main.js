@@ -1,5 +1,19 @@
 const utils = require('@iobroker/adapter-core'); // Get common adapter utils
 const axios = require('axios').default;
+const https = require('node:https');
+// Some printers (e.g. ET-5150) redirect http to https and use a self-signed certificate.
+// Certificate verification is only switched off for such a printer, and only after a request failed with a
+// certificate error. It is safe here, because the adapter only reads the status pages of the printer in the
+// local network (configured IP) and sends no credentials. All other printers keep the unchanged request.
+const insecureClient = axios.create({ httpsAgent: new https.Agent({ rejectUnauthorized: false }) });
+const certificateErrors = [
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'CERT_HAS_EXPIRED',
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+];
+let selfSignedCertificate = false;
 let callReadPrinter;
 let ip = '';
 const baselevel = 50; // bedeutet: in der Webseite wird ein Balken von 100% Höhe 50px hoch gezeichnet.
@@ -63,6 +77,105 @@ const ink = {
     },
 };
 
+// fill level of the maintenance box (e.g. ET-5150), only created if the printer shows it
+const waste_rx = "IMAGE\\/Ink_Waste\\.PNG\\' height=\\'([0-9]{1,2})\\'";
+
+// additional page counters on INFO_MENTINFO (e.g. ET-5150), only created if the printer shows them
+// labels in German and English, as shown by the printer's web interface
+const counters = [
+    {
+        state: 'bw_pages',
+        name: 'Total black and white pages',
+        labels: ['Gesamtanzahl S&amp;W-Seiten', 'Total Number of B&amp;W Pages'],
+    },
+    {
+        state: 'color_pages',
+        name: 'Total color pages',
+        labels: ['Gesamtanzahl Farbe-Seiten', 'Total Number of Color Pages'],
+    },
+    {
+        state: 'duplex_pages',
+        name: 'Total 2-sided pages',
+        labels: ['Gesamtanzahl 2-seitige Druckseiten', 'Total Number of 2-Sided Printing Pages'],
+    },
+    {
+        state: 'simplex_pages',
+        name: 'Total 1-sided pages',
+        labels: ['Gesamtanzahl 1-seitige Druckseiten', 'Total Number of 1-Sided Printing Pages'],
+    },
+    { state: 'bw_copy', name: 'Black and white copies', labels: ['S&amp;W-Kopie', 'B&amp;W Copy'] },
+    { state: 'color_copy', name: 'Color copies', labels: ['Farbe-Kopie', 'Color Copy'] },
+    { state: 'bw_fax', name: 'Black and white fax', labels: ['S&amp;W-Fax', 'B&amp;W Fax'] },
+    { state: 'color_fax', name: 'Color fax', labels: ['Farbe-Fax', 'Color Fax'] },
+    { state: 'bw_scan', name: 'Black and white scans', labels: ['S&amp;W-Scan', 'B&amp;W Scan'] },
+    { state: 'color_scan', name: 'Color scans', labels: ['Farbe-Scan', 'Color Scan'] },
+    {
+        state: 'bw_print_computer',
+        name: 'Black and white prints from computer or mobile device',
+        labels: ['S&amp;W-Druck vom Computer oder Mobilgerät', 'B&amp;W Print from Computer or Mobile Device'],
+    },
+    {
+        state: 'color_print_computer',
+        name: 'Color prints from computer or mobile device',
+        labels: ['Farbe-Druck vom Computer oder Mobilgerät', 'Color Print from Computer or Mobile Device'],
+    },
+    {
+        state: 'bw_print_other',
+        name: 'Black and white prints from memory device or other functions',
+        // the printer sends these two labels without &amp; (the English one with a plain &)
+        labels: [
+            'S/W-Druck von Speichergerät oder Andere Funktionen',
+            'B&W Print from Memory Device or Other Functions',
+        ],
+    },
+    {
+        state: 'color_print_other',
+        name: 'Color prints from memory device or other functions',
+        labels: [
+            'Farbdruck von Speichergerät oder Andere Funktionen',
+            'Color Print from Memory Device or Other Functions',
+        ],
+    },
+    {
+        state: 'escpr_pages',
+        name: 'Pages printed with ESC/P-R',
+        labels: ['Von ESC/P-R gedruckt', 'Printed from ESC/P-R'],
+    },
+    { state: 'pcl_pages', name: 'Pages printed with PCL', labels: ['Von PCL gedruckt', 'Printed from PCL'] },
+    {
+        state: 'postscript_pdf_pages',
+        name: 'Pages printed with PostScript and PDF',
+        labels: ['In PostScript und PDF gedruckt', 'Printed in PostScript and PDF'],
+    },
+    {
+        state: 'escpage_pages',
+        name: 'Pages printed with ESC/Page',
+        labels: ['Gedruckt von ESC/Seite', 'Printed from ESC/Page'],
+    },
+    { state: 'other_language_pages', name: 'Pages printed with other languages', labels: ['Sonstiges', 'Other'] },
+];
+
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+async function getPage(link) {
+    if (!selfSignedCertificate) {
+        try {
+            return await axios.get(link);
+        } catch (err) {
+            if (!certificateErrors.includes(err.code)) {
+                throw err;
+            }
+            selfSignedCertificate = true;
+            adapter.log.info(
+                `Printer uses a certificate that cannot be verified (${err.code}), reading it without verification`,
+            );
+        }
+    }
+    return insecureClient.get(link);
+}
+
 function readSettings() {
     //check if IP is entered in settings
 
@@ -90,7 +203,7 @@ async function readPrinterStatus() {
 
     const link = `http://${ip}/PRESENTATION/ADVANCED/INFO_PRTINFO/TOP`;
 
-    const resp = await axios.get(link);
+    const resp = await getPage(link);
     if (resp.status === 200) {
         adapter.setState('info.ip', {
             val: ip,
@@ -158,6 +271,31 @@ async function readPrinterStatus() {
             adapter.log.debug(`${ink[i].name} Level: ${level}%`);
         } // end for
 
+        // read maintenance box
+        rx = new RegExp(waste_rx, 'g');
+        let waste_string;
+        while ((match = rx.exec(resp.data)) != null) {
+            waste_string = match[1];
+        }
+        if (waste_string !== undefined) {
+            await adapter.setObjectNotExists('inks.waste', {
+                type: 'state',
+                common: {
+                    role: 'level',
+                    name: 'Fill level of maintenance box',
+                    desc: 'Fill level of maintenance box',
+                    type: 'number',
+                    unit: '%',
+                    read: true,
+                    write: false,
+                },
+                native: {},
+            });
+            const waste = (parseInt(waste_string, 10) * 100) / baselevel;
+            adapter.log.debug(`Maintenance box Level: ${waste}%`);
+            adapter.setState('inks.waste', { val: waste, ack: true });
+        }
+
         adapter.log.debug('Channels and states created/read');
     } else {
         adapter.log.warn('Cannot connect to Printer:');
@@ -173,7 +311,7 @@ async function readPrinterNetwork() {
 
     const link = `http://${ip}/PRESENTATION/ADVANCED/INFO_NWINFO/TOP`;
 
-    const resp = await axios.get(link);
+    const resp = await getPage(link);
     if (resp.status === 200) {
         adapter.setState('info.ip', {
             val: ip,
@@ -214,7 +352,7 @@ async function readPrinterMaintenance() {
 
     const link = `http://${ip}/PRESENTATION/ADVANCED/INFO_MENTINFO/TOP`;
 
-    const resp = await axios.get(link);
+    const resp = await getPage(link);
     if (resp.status === 200) {
         adapter.setState('info.ip', {
             val: ip,
@@ -243,6 +381,41 @@ async function readPrinterMaintenance() {
         const page_count = parseInt(printed_pages_string, 10);
         adapter.log.debug(`page_count: ${page_count}`);
         adapter.setState('info.page_count', { val: page_count, ack: true });
+
+        // ADDITIONAL PAGE COUNTERS
+        for (const counter of counters) {
+            rx = new RegExp(
+                `(?:${counter.labels.map(escapeRegExp).join('|')})&nbsp;:<\\/span><\\/dt><dd class="value clearfix"><div class="preserve-white-space">(\\d+)<\\/div>`,
+                'g',
+            );
+            let counter_string;
+            while ((match = rx.exec(resp.data)) != null) {
+                counter_string = match[1];
+            }
+            if (counter_string === undefined) {
+                continue;
+            }
+            await adapter.setObjectNotExists('counters', {
+                type: 'channel',
+                common: { name: 'Page counters' },
+                native: {},
+            });
+            await adapter.setObjectNotExists(`counters.${counter.state}`, {
+                type: 'state',
+                common: {
+                    role: 'value',
+                    name: counter.name,
+                    desc: counter.name,
+                    type: 'number',
+                    read: true,
+                    write: false,
+                },
+                native: {},
+            });
+            const counter_value = parseInt(counter_string, 10);
+            adapter.log.debug(`${counter.state}: ${counter_value}`);
+            adapter.setState(`counters.${counter.state}`, { val: counter_value, ack: true });
+        }
 
         adapter.log.debug('Channels and states created/read');
     } else {
