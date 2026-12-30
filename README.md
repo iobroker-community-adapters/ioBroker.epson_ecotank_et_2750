@@ -37,7 +37,7 @@ Ideally, please use GitHub issues for this, with the best method achieved by set
 ## Changelog
 
 ### **WORK IN PROGRESS**
-- (copilot) Adapter requires node.js >= 22.19.0 now
+- (copilot) Adapter requires node.js >= 22.22.2 now
 - (NorthLight-EWR) Support for printers that redirect to https with a self-signed certificate (e.g. EPSON EcoTank ET-5150)
 - (NorthLight-EWR) New state inks.waste: fill level of the maintenance box (if shown by the printer)
 - (NorthLight-EWR) New channel counters: additional page counters from the usage page (if shown by the printer, German and English labels)
